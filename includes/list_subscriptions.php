@@ -348,6 +348,7 @@ function buildSubscriptionsPayload($subscriptions, $sort, $categories, $folders,
             'can_toggle_paid' => !$oneTime && !$subscription['inactive'],
             'paid_this_cycle' => !empty($subscription['paid_this_cycle']),
             'auto_renew' => $autoRenew,
+            'notify' => !empty($subscription['notify']),
             'can_renew' => !$autoRenew && !$oneTime,
             'billing_cycle' => htmlToText($subscription['billing_cycle']),
             'cycle_title' => htmlToText($oneTime
@@ -498,6 +499,11 @@ function printSubscriptions($subscriptions, $sort, $categories, $folders, $membe
                         <img src="<?= $subscription['payment_method_icon'] ?>"
                             title="<?= htmlSafe(translate('payment_method', $i18n) . ': ' . $subscription['payment_method_name']) ?>" />
                         <?php } ?>
+                    </span>
+                    <span class="notify-status<?= $subscription['notify'] ? '' : ' off' ?>"
+                        onClick="toggleSubscriptionNotify(event, <?= $subscription['id'] ?>)"
+                        title="<?= translate('notifications', $i18n) ?>">
+                        <i class="fa-solid <?= $subscription['notify'] ? 'fa-bell' : 'fa-bell-slash' ?>"></i>
                     </span>
                     <?php
                     $desktopMenuButtonClass = ""; {
