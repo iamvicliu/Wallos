@@ -176,96 +176,78 @@ PR 分支里的迁移号已于 2026-10-18 改成上游下一个空号：#1269 = 
 
 ## 五、部署
 
-**线上位置**：一台 arm64（aarch64）服务器，`ssh -i <SSH 密钥> ubuntu@<部署服务器>`，命令前加 `sudo docker`。服务器地址与密钥只记在本地，不进仓库。
-数据在 `/home/ubuntu/wallos/`（`db/wallos.db` + `logos/`），**只 bind mount 这两个目录**，
-**部署只换代码，别动数据目录**。入口 `https://<Wallos 域名>` → Cloudflare → nginx `wallet.conf` → `127.0.0.1:8282`。
+**线上位置**：一台 arm64（aarch64）服务器，通过 SSH 登录后用 Docker 部署。服务器地址、登录用户与密钥只记在本地，不进仓库。
+容器只 bind mount **数据库目录**（`<数据目录>/db`）和 **Logo 目录**（`<数据目录>/logos`），**部署只换代码，别动数据目录**。入口为反向代理转发到本机容器映射端口。
 
-> 2026-10-08 从旧的 x86_64 服务器整体迁到 arm：旧服务器上的 `wallos`(fork 镜像)/
-> `wallos-old`(官方镜像) 容器都已停止但**保留**，数据也在，是整体退回的现成退路。
-> 注意线上是 aarch64，**镜像必须在部署服务器本机构建**（旧服务器那份 x86_64 用不了）。
+> 注意线上是 aarch64 架构，**镜像必须在部署服务器本机构建**，避免本地交叉构建架构不兼容。
 
 ### 镜像怎么构建
 
 用仓库根目录的 **`Dockerfile.fork`**（在官方镜像上叠应用层），**不是**官方那个 `Dockerfile`。
-原因：服务器只有 954MB 内存 / 2 核，官方 Dockerfile 要编译 `intl`(ICU) 等扩展，容易 OOM；
+原因：低内存 ARM 服务器编译 `intl`(ICU) 等扩展容易 OOM；
 而本 fork 只改应用层文件，叠一层结果等价。
 
 ```bash
 # 1) 本机把代码传上去（排除 .git）
 cd <本仓库根目录>
 tar czf - --exclude='./.git' --exclude='.DS_Store' . \
-  | ssh -i <SSH 密钥> ubuntu@<部署服务器> \
-    'mkdir -p /home/ubuntu/wallos-build && tar xzf - -C /home/ubuntu/wallos-build'
+  | ssh -i <SSH 密钥> <部署用户>@<部署服务器> \
+    'mkdir -p <构建目录> && tar xzf - -C <构建目录>'
 
 # 2) 服务器上构建（线上是 arm64/aarch64，一律在服务器构建，保证与线上同架构）
-ssh … 'cd /home/ubuntu/wallos-build && sudo docker build -f Dockerfile.fork -t wallos-fork:<版本>-<序号> .'
+ssh <部署服务器> 'cd <构建目录> && sudo docker build -f Dockerfile.fork -t wallos-fork:<版本>-<序号> .'
 ```
 
 ### 发布
 
 ```bash
 # 备份（SQLite 在线备份，别直接 cp 运行中的库）
-TS=$(date +%Y%m%d-%H%M%S); BK=/home/ubuntu/wallos-backup/$TS; mkdir -p "$BK"
-python3 -c "import sqlite3;s=sqlite3.connect('file:/home/ubuntu/wallos/db/wallos.db?mode=ro',uri=True);d=sqlite3.connect('$BK/wallos.db');s.backup(d)"
+TS=$(date +%Y%m%d-%H%M%S); BK="<备份目录>/$TS"; mkdir -p "$BK"
+python3 -c "import sqlite3;s=sqlite3.connect('file:<数据目录>/db/wallos.db?mode=ro',uri=True);d=sqlite3.connect('$BK/wallos.db');s.backup(d)"
 sudo docker inspect wallos > "$BK/wallos-container.json"
 
 # 切换（旧容器改名保留，方便回滚）
 sudo docker stop wallos && sudo docker rename wallos wallos-old
 sudo docker run -d --name wallos --restart unless-stopped \
-  -p 127.0.0.1:8282:80 \
-  -v /home/ubuntu/wallos/db:/var/www/html/db \
-  -v /home/ubuntu/wallos/logos:/var/www/html/images/uploads/logos \
+  -p 127.0.0.1:<容器端口>:80 \
+  -v <数据目录>/db:/var/www/html/db \
+  -v <数据目录>/logos:/var/www/html/images/uploads/logos \
   --label com.centurylinklabs.watchtower.enable=false \
   wallos-fork:<版本>-<序号>
 ```
 
 **回滚**：数据在 bind mount 上，重建容器即可恢复，所以回滚就是「用旧镜像名重建」——
 把上面的 `wallos-fork:<新版本>` 换成上一版镜像（如 `sudo docker rm -f wallos` 后重新 `docker run`）。
-数据坏了就用 `wallos-backup/<时间戳>/wallos.db` 恢复。旧服务器上的容器与数据已于 2026-10-17 删除，
-不再有「整体退回旧服务器」这条路。
+数据坏了就用 `<备份目录>/<时间戳>/wallos.db` 恢复。
 
-**上线后必须确认**：容器 `healthy`、`https://<Wallos 域名>/login.php` 返回 200、
-`/var/log/cron/*.log` 继续在写、订阅与货币数量不变；改过 JS/CSS 的话还要做第 5 个坑里的清缓存。
+**上线后必须确认**：容器 `healthy`、登录页返回 200、
+`/var/log/cron/*.log` 继续在写、既有订阅与货币数量不变；改过 JS/CSS 的话还要做第 5 个坑里的清缓存。
 
 ### 五个坑
 
-1. **Watchtower 必须排除这个容器**，否则会被拉回官方镜像、自用功能全部冲掉（2026-10 已发生过一次）。
+1. **Watchtower 必须排除这个容器**，否则会被拉回官方镜像、自用功能全部冲掉。
    `--label com.centurylinklabs.watchtower.enable=false` 对**没有** `--label-enable` 的 Watchtower
-   同样生效（已查官方文档确认）。**每次 `docker run` 重建容器都要带上这个标签** ——
-   2026-10-08 迁到 arm 时就漏过一次，已补。
-   两个宿主机的 Watchtower 都是每天 **02:00 UTC**（北京 10:00）跑一次。
+   同样生效（已查官方文档确认）。**每次 `docker run` 重建容器都要带上这个标签**。
 2. **不要用 `bellamy/wallos:latest`**，那是官方镜像。
 3. 容器内的定时任务是**正常执行**的，改部署方式时别弄丢：Dockerfile 把仓库根目录的 `cronjobs`
    复制到 `/etc/cron.d/cronjobs`，`startup.sh` 里的 `crontab -d -u root` 删的只是
    `/etc/crontabs/` 那份**副本**（防重复执行），dcron 读的是 `/etc/cron.d/cronjobs`。
-   证据：容器内 `/var/log/cron/*.log` 每天都有记录（含 02:00 的汇率刷新）。
-   注意容器时区是 **UTC**：汇率刷新 = 北京 10:00、通知推送（sendnotifications 09:00）= 北京 17:00。
-4. **arm 的 `/home/ubuntu/wallos/` 里只放 `db/` 和 `logos/`**，别放代码、别放 compose 文件。
-   5 月旧部署留下的 `docker-compose.yml`（指向官方镜像）和 16 个 php/js/css 残留已于 2026-10-08 清理；
-   以后也不要在这个目录跑 `docker compose up -d`，否则会起第二个容器抢 8282 端口并降级应用。
-5. **改了 JS/CSS 必须改版本号，并清 Cloudflare 缓存**。
+   容器内时区默认为 **UTC**，配定时任务和排查日志时留意与本地时区的换算。
+4. **宿主机 `<数据目录>` 里只放 `db/` 和 `logos/`**，别放代码、别放 compose 文件，
+   避免误跑 `docker compose up -d` 起第二个容器抢端口并降级应用。
+5. **改了 JS/CSS 必须改版本号，并清 CDN 缓存**。
    `service-worker.php` 的静态缓存名跟 `includes/version.php` 走，不改版本号浏览器永远用旧 JS。
    但光改版本号还不够：Service Worker 预缓存的是**不带查询参数**的 URL（如 `scripts/subscription-details.js`），
-   Cloudflare 会把这个 URL 缓存一段时间（2026-10-17 实测 `cf-cache-status: HIT`），
-   新 Service Worker 安装时就会拿到 Cloudflare 里的旧文件，并以新版本号存进缓存。
-   所以上线后要按 URL 清掉改过的静态文件，**带版本号和不带版本号的两个 URL 都要清**
-   （2026-10-17 第二次上线时只清了不带参数的，浏览器拿 `styles.css?v5.8.3.2` 仍命中旧文件）：
-   `POST /zones/<zone>/purge_cache`，body `{"files":["https://<Wallos 域名>/scripts/xxx.js","https://<Wallos 域名>/scripts/xxx.js?<版本号>"]}`。
+   CDN 可能会把这个 URL 缓存一段时间，新 Service Worker 安装时就会拿到 CDN 里的旧文件，并以新版本号存进缓存。
+   所以上线后要按 URL 清掉改过的静态文件，**带版本号和不带版本号的两个 URL 都要清**：
+   同时清理 `https://<Wallos 域名>/scripts/xxx.js` 与 `https://<Wallos 域名>/scripts/xxx.js?<版本号>`。
    清完用浏览器 `fetch(url,{cache:'reload'})` 检查内容里有没有新代码，别只看 purge 返回 success。
    已经装了坏缓存的浏览器，要等下一个版本号才会自愈，或者手动清站点数据。
-   另一个现象（2026-10-18 实测）：升级后**第一次**打开页面，新 worker 还在预缓存（约 150 个文件，要一阵子），
-   这期间是**旧 worker** 在服务，它用 `ignoreSearch` 缓存优先，把旧版 CSS 配给新页面
-   （表现：两个批量按钮、卡片没有勾选框）。刷新即恢复。fork 从 v5.10.0.2 起带修复（上游 PR #1279），
-   请求版本号与 worker 版本不一致就走网络；因为修复在 worker 里，**下一次升级起**才生效。
+   fork 从 v5.10.0.2 起已带修复（上游 PR #1279）：请求版本号与 worker 版本不一致就走网络，避免升级后首次加载配对旧 CSS。
 
 
 ---
 
 ## 六、上线记录
 
-- 2026-10-18（北京时间 14:33）：生产换成 `wallos-fork:5.10.0-1`，迁移 900000–900002 执行成功，两张关联表各回填 83 行；
-  订阅 83、货币 10 不变；备份 `wallos-backup/20261018-143328`；回滚容器 `wallos-old` = `5.8.3-6`。
-- 2026-10-18（北京时间 16:35）：生产换成 `wallos-fork:5.10.0-2`（只改 `service-worker.php` + 版本号，无迁移）；
-  订阅 83、货币 10 不变，容器 healthy，登录页 200；浏览器实测版本不一致走网络、一致走缓存，旧静态缓存被清掉。
-  只改 PHP，没清 Cloudflare。备份 `wallos-backup/20261018-083524`（目录名为服务器 UTC 时间）；
-  上一版容器改名保留为 `wallos-5.10.0-1`（停止），`wallos-old` = `5.8.3-6` 也仍保留。
+具体实例配置、生产上线台账与备份路径仅保存在本地个人记录，不写入公开仓库。
